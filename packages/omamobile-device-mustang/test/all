@@ -102,8 +102,11 @@ shift
 cmd=${1:-}
 shift
 if [[ $cmd == is-active ]]; then
-  [[ ${MOCK_DBUS_BROKER:-1} == 1 ]]
-  exit $?
+  case "${MOCK_DBUS_BROKER:-1}" in
+    1) echo active; exit 0 ;;
+    0) echo inactive; exit 3 ;;
+    *) exit 1 ;;
+  esac
 fi
 [[ -n ${MOCK_SYSTEMD_FAIL:-} ]] && exit 1
 touch "$state"
@@ -296,8 +299,9 @@ assert_absent '^VK_DRIVER_FILES=' "$sys_env"
 assert_absent '^LAGUNA_PVR_ICD=' "$sys_env"
 rm -f "$tmp/usr/lib/dri/powervr_dri.so"
 
-# 8. dbus-broker active must NEVER send VAR= to dbus-update-activation-environment
-#    (even if systemctl fails), while standalone dbus-daemon updates both buses.
+# 8. dbus-broker active or probe failure must NEVER send VAR= to
+#    dbus-update-activation-environment, while standalone dbus-daemon (or custom
+#    DBUS_SESSION_BUS_ADDRESS) updates both buses and warns on systemctl failure.
 : > "$tmp/dbus.env"
 out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
   MOCK_DBUS_BROKER=1 MOCK_SYSTEMD_FAIL=1 2>"$tmp/err8a")
@@ -308,15 +312,31 @@ grep -q 'warning: failed to sync systemd --user' "$tmp/err8a"
 
 : > "$tmp/dbus.env"
 out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
-  MOCK_DBUS_BROKER=0 2>"$tmp/err8b")
+  MOCK_DBUS_BROKER=error MOCK_SYSTEMD_FAIL=1 2>"$tmp/err8err")
 grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
-sys_env=$(cat "$tmp/systemd.env")
-grep -qx "LAGUNA_PVR_ICD=$tmp/icd/good.json" <<< "$sys_env"
+test ! -s "$tmp/dbus.env"
+grep -q 'warning: failed to sync systemd --user' "$tmp/err8err"
+
+: > "$tmp/dbus.env"
+out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
+  MOCK_DBUS_BROKER=0 MOCK_SYSTEMD_FAIL=1 2>"$tmp/err8b")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+grep -q 'warning: failed to sync systemd --user' "$tmp/err8b"
 dbus_env=$(cat "$tmp/dbus.env")
 grep -qx 'GALLIUM_DRIVER=zink' <<< "$dbus_env"
 grep -qx "LAGUNA_PVR_ICD=$tmp/icd/good.json" <<< "$dbus_env"
 grep -qx 'LIBGL_ALWAYS_SOFTWARE=' <<< "$dbus_env"
 grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=' <<< "$dbus_env"
+
+: > "$tmp/dbus.env"
+out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
+  MOCK_DBUS_BROKER=1 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/custom-bus" 2>"$tmp/err8c")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+sys_env=$(cat "$tmp/systemd.env")
+grep -qx "LAGUNA_PVR_ICD=$tmp/icd/good.json" <<< "$sys_env"
+dbus_env=$(cat "$tmp/dbus.env")
+grep -qx 'GALLIUM_DRIVER=zink' <<< "$dbus_env"
+grep -qx 'LIBGL_ALWAYS_SOFTWARE=' <<< "$dbus_env"
 
 # 9. Unknown LAGUNA_RENDER_MODE is rejected explicitly and falls back to llvmpipe.
 out=$(run_full_dry bogus-mode "$tmp/icd/good.json" 2>"$tmp/err9")
@@ -340,6 +360,11 @@ printf 'launch mode=%s gallium=%s vk=%s\n' \
   >> "${MOCK_HYPR_LOG:?}"
 if [[ -n ${MOCK_SELF_SIGTERM:-} ]]; then
   kill -TERM $$
+fi
+if [[ -n ${MOCK_SELF_SIGINT:-} ]]; then
+  kill -INT $$
+  sleep 1
+  exit 99
 fi
 if [[ -n ${MOCK_WAIT_TERM:-} ]]; then
   echo $$ > "${MOCK_CHILD_PID_FILE:?}"
@@ -405,30 +430,31 @@ env -i PATH="$tmp/bin:$PATH" \
 test "$(wc -l < "$tmp/hypr.log" | tr -d ' ')" = "1"
 grep -qx 'launch mode=llvmpipe gallium=llvmpipe vk=none' "$tmp/hypr.log"
 
-# 10c. Direct SIGTERM to supervised compositor must NOT write fallback stamp.
-: > "$tmp/hypr.log"
-rm -f "$tmp/runtime/laguna-hyprland-gpu-fallback"
-rc=0
-env -i PATH="$tmp/bin:$PATH" \
-  XDG_RUNTIME_DIR="$tmp/runtime" \
-  LAGUNA_SKIP_SEATD_WAIT=1 \
-  LAGUNA_SKIP_DBUS_START=1 \
-  LAGUNA_ALLOW_FAKE_DRM=1 \
-  LAGUNA_ENV_BOOTSTRAP="$tmp/no-bootstrap" \
-  LAGUNA_DRI_DEV_DIR="$tmp/dev/dri" \
-  LAGUNA_SYS_DRM_DIR="$tmp/sys/class/drm" \
-  LAGUNA_DRI_LIB_DIR="$tmp/usr/lib/dri" \
-  LAGUNA_PVR_ICD="$tmp/icd/good.json" \
-  LAGUNA_HYPRLAND_BIN="$tmp/bin/mock-hyprland" \
-  LAGUNA_HYPRLAND_CONFIG="$tmp/hypr.lua" \
-  MOCK_SYSTEMD_ENV_FILE="$tmp/systemd.env" \
-  MOCK_DBUS_ENV_FILE="$tmp/dbus.env" \
-  MOCK_HYPR_LOG="$tmp/hypr.log" \
-  MOCK_SELF_SIGTERM=1 \
-  bash "$script" 2>"$tmp/err10c" || rc=$?
-test "$rc" = "143"
-test ! -e "$tmp/runtime/laguna-hyprland-gpu-fallback"
-test "$(wc -l < "$tmp/hypr.log" | tr -d ' ')" = "1"
+# 10c. Direct SIGTERM or SIGINT to supervised compositor terminates it cleanly,
+#      exits 0 (no Restart=on-failure loop), and does NOT write fallback stamp.
+for sig_var in MOCK_SELF_SIGTERM MOCK_SELF_SIGINT; do
+  : > "$tmp/hypr.log"
+  rm -f "$tmp/runtime/laguna-hyprland-gpu-fallback"
+  env -i PATH="$tmp/bin:$PATH" \
+    XDG_RUNTIME_DIR="$tmp/runtime" \
+    LAGUNA_SKIP_SEATD_WAIT=1 \
+    LAGUNA_SKIP_DBUS_START=1 \
+    LAGUNA_ALLOW_FAKE_DRM=1 \
+    LAGUNA_ENV_BOOTSTRAP="$tmp/no-bootstrap" \
+    LAGUNA_DRI_DEV_DIR="$tmp/dev/dri" \
+    LAGUNA_SYS_DRM_DIR="$tmp/sys/class/drm" \
+    LAGUNA_DRI_LIB_DIR="$tmp/usr/lib/dri" \
+    LAGUNA_PVR_ICD="$tmp/icd/good.json" \
+    LAGUNA_HYPRLAND_BIN="$tmp/bin/mock-hyprland" \
+    LAGUNA_HYPRLAND_CONFIG="$tmp/hypr.lua" \
+    MOCK_SYSTEMD_ENV_FILE="$tmp/systemd.env" \
+    MOCK_DBUS_ENV_FILE="$tmp/dbus.env" \
+    MOCK_HYPR_LOG="$tmp/hypr.log" \
+    "$sig_var=1" \
+    bash "$script" 2>"$tmp/err10c_$sig_var"
+  test ! -e "$tmp/runtime/laguna-hyprland-gpu-fallback"
+  test "$(wc -l < "$tmp/hypr.log" | tr -d ' ')" = "1"
+done
 
 # 10d. SIGTERM to launcher forwards to child, waits until child is reaped,
 #      and does NOT write fallback stamp.

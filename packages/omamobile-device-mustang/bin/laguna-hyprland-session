@@ -189,9 +189,34 @@ elif [[ $requested_mode != llvmpipe ]]; then
     done
 fi
 
-session_bus_uses_dbus_broker() {
-    command -v systemctl >/dev/null 2>&1 &&
-        systemctl --user is-active --quiet dbus-broker.service 2>/dev/null
+session_bus_backend() {
+    if [[ ${DBUS_SESSION_BUS_ADDRESS:-} != "unix:path=$XDG_RUNTIME_DIR/bus" ]]; then
+        printf '%s\n' standalone
+        return 0
+    fi
+    if [[ ${started_standalone_dbus:-0} == 1 ]]; then
+        printf '%s\n' standalone
+        return 0
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        printf '%s\n' standalone
+        return 0
+    fi
+    local state rc=0
+    state=$(systemctl --user is-active dbus-broker.service 2>/dev/null) || rc=$?
+    case "$state" in
+        active|activating|reloading)
+            printf '%s\n' broker
+            ;;
+        inactive|failed|deactivating)
+            printf '%s\n' standalone
+            ;;
+        *)
+            # Probe failed (e.g. systemd --user unreachable or unknown state):
+            # do not assume standalone and risk sending VAR= to dbus-broker.
+            printf '%s\n' unknown
+            ;;
+    esac
 }
 
 sync_activation_env() {
@@ -200,7 +225,7 @@ sync_activation_env() {
     local export_vars=(AQ_DRM_DEVICES EGL_PLATFORM QT_QPA_PLATFORM LAGUNA_RENDER_MODE MESA_SHADER_CACHE_MAX_SIZE)
     local dbus_args=()
     local var
-    local using_dbus_broker=0
+    local bus_backend
 
     case "$mode" in
         pvr-volcanic)
@@ -216,24 +241,21 @@ sync_activation_env() {
             ;;
     esac
 
-    if session_bus_uses_dbus_broker; then
-        using_dbus_broker=1
-    fi
+    bus_backend=$(session_bus_backend)
 
     if command -v systemctl >/dev/null 2>&1; then
         if ! systemctl --user unset-environment "${unset_vars[@]}" 2>/dev/null || \
            ! systemctl --user import-environment "${export_vars[@]}" 2>/dev/null; then
-            if (( using_dbus_broker )); then
-                printf 'laguna-hyprland-session: warning: failed to sync systemd --user activation environment\n' >&2
-            fi
+            printf 'laguna-hyprland-session: warning: failed to sync systemd --user activation environment\n' >&2
         fi
     fi
 
     # On dbus-broker systems, dbus-broker delegates activation env to systemd --user;
     # sending VAR= would re-insert empty strings into systemd --user.
-    # For standalone dbus-daemon (even alongside systemd --user), update the bus
-    # directly and overwrite cleared vars to empty since D-Bus has no unset op.
-    if (( ! using_dbus_broker )) && command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    # For standalone dbus-daemon (including a custom DBUS_SESSION_BUS_ADDRESS
+    # alongside systemd --user), update the bus directly and overwrite cleared vars
+    # to empty since D-Bus has no unset op.
+    if [[ $bus_backend == standalone ]] && command -v dbus-update-activation-environment >/dev/null 2>&1; then
         for var in "${export_vars[@]}"; do
             dbus_args+=("$var=${!var-}")
         done
@@ -285,6 +307,7 @@ log_render_mode() {
         "$render_mode" "$kms_card" "${selected_render:-none}" "${pvr_icd:-none}" >&2
 }
 
+started_standalone_dbus=0
 ensure_session_bus() {
     [[ -z ${LAGUNA_SKIP_DBUS_START:-} ]] || return 0
     [[ -r /proc/net/unix ]] || return 0
@@ -292,6 +315,7 @@ ensure_session_bus() {
     # In /proc/net/unix, 00010000 is the accept flag and 0001 is SOCK_STREAM.
     if ! awk -v path="$bus_socket" '$4 == "00010000" && $5 == "0001" && $8 == path { listening = 1; exit } END { exit !listening }' /proc/net/unix; then
         /usr/sbin/dbus-daemon --session --fork --address="$DBUS_SESSION_BUS_ADDRESS"
+        started_standalone_dbus=1
     fi
 }
 
@@ -309,10 +333,17 @@ fi
 
 if [[ $requested_mode == auto && $render_mode != llvmpipe ]]; then
     stopping=0
+    child_pid=
     start_sec=$SECONDS
-    "$hyprland_bin" --i-am-really-stupid --config "$hyprland_config" <&0 &
+    trap 'stopping=1; [[ -n $child_pid ]] && kill -TERM "$child_pid" 2>/dev/null || true' TERM INT
+    # Non-interactive bash "&" ignores SIGINT/SIGQUIT in the child; restore
+    # SIG_DFL before exec so direct SIGINT terminates Hyprland cleanly.
+    python3 -c 'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); signal.signal(signal.SIGQUIT, signal.SIG_DFL); os.execvp(sys.argv[1], sys.argv[1:])' \
+        "$hyprland_bin" --i-am-really-stupid --config "$hyprland_config" <&0 &
     child_pid=$!
-    trap 'stopping=1; kill -TERM "$child_pid" 2>/dev/null || true' TERM INT
+    if (( stopping )); then
+        kill -TERM "$child_pid" 2>/dev/null || true
+    fi
     rc=0
     while true; do
         wait "$child_pid" && { rc=0; break; } || rc=$?
@@ -324,7 +355,7 @@ if [[ $requested_mode == auto && $render_mode != llvmpipe ]]; then
     trap - TERM INT
 
     if (( rc == 0 || stopping || rc == 130 || rc == 143 )); then
-        exit "$rc"
+        exit 0
     fi
 
     elapsed=$((SECONDS - start_sec))
