@@ -14,47 +14,134 @@ trap 'rm -rf "$tmp"' EXIT
 
 mkdir -p "$tmp/dev/dri" "$tmp/sys/class/drm/card0-DSI-1" \
   "$tmp/sys/class/drm/renderD128/device" "$tmp/drivers/powervr" \
-  "$tmp/usr/lib/dri" "$tmp/icd" "$tmp/fakebin" "$tmp/home/.config" "$tmp/stage"
+  "$tmp/usr/lib/dri" "$tmp/icd/lib" "$tmp/libdir" "$tmp/runtime" "$tmp/bin"
+
 : > "$tmp/dev/dri/card0"
 : > "$tmp/dev/dri/renderD128"
 : > "$tmp/sys/class/drm/card0-DSI-1/status"
 ln -s "$tmp/drivers/powervr" "$tmp/sys/class/drm/renderD128/device/driver"
 : > "$tmp/usr/lib/dri/zink_dri.so"
-: > "$tmp/icd/libvulkan_powervr_mesa.so"
+
+# Write a minimal ELF header so validator rejects 0-byte/non-ELF stubs.
+printf '\177ELF\002\001\001\000' > "$tmp/icd/libvulkan_powervr_mesa.so"
+printf '\177ELF\002\001\001\000' > "$tmp/icd/lib/libvulkan_rel.so"
+printf '\177ELF\002\001\001\000' > "$tmp/libdir/libvulkan_bare.so"
+: > "$tmp/icd/empty.so"
+mkdir -p "$tmp/icd/dir_as_lib.so"
 
 cat > "$tmp/icd/good.json" <<EOF
 {"file_format_version":"1.0.1","ICD":{"library_path":"$tmp/icd/libvulkan_powervr_mesa.so","api_version":"1.4.368"}}
 EOF
+cat > "$tmp/icd/multiline-rel.json" <<'EOF'
+{
+  "file_format_version": "1.0.1",
+  "ICD": {
+    "library_path":
+      "./lib/libvulkan_rel.so",
+    "api_version": "1.4.368"
+  }
+}
+EOF
+cat > "$tmp/icd/bare-name.json" <<'EOF'
+{"file_format_version":"1.0.1","ICD":{"library_path":"libvulkan_bare.so","api_version":"1.4.368"}}
+EOF
 cat > "$tmp/icd/missing-lib.json" <<EOF
 {"file_format_version":"1.0.1","ICD":{"library_path":"$tmp/icd/does-not-exist.so","api_version":"1.4.368"}}
 EOF
-
-cat > "$tmp/fakebin/systemctl" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$*" >> "$FAKE_SYSTEMCTL_LOG"
+cat > "$tmp/icd/empty-lib.json" <<EOF
+{"file_format_version":"1.0.1","ICD":{"library_path":"$tmp/icd/empty.so","api_version":"1.4.368"}}
 EOF
-chmod +x "$tmp/fakebin/systemctl"
-
-cat > "$tmp/fakebin/chromium" <<'EOF'
-#!/usr/bin/env bash
-printf '%s\n' "$@"
+cat > "$tmp/icd/dir-lib.json" <<EOF
+{"file_format_version":"1.0.1","ICD":{"library_path":"$tmp/icd/dir_as_lib.so","api_version":"1.4.368"}}
 EOF
-chmod +x "$tmp/fakebin/chromium"
+cat > "$tmp/icd/malformed.json" <<EOF
+{"ICD":{"library_path":"$tmp/icd/libvulkan_powervr_mesa.so" BROKEN
+EOF
+cat > "$tmp/icd/outside-icd.json" <<EOF
+{"file_format_version":"1.0.1","library_path":"$tmp/icd/libvulkan_powervr_mesa.so","ICD":{}}
+EOF
 
-sed -n '/^shopt -s nullglob/,$p' "$script" > "$tmp/probe.sh"
+# Mock systemctl that maintains a real persistent user-env state file so tests
+# verify the EFFECTIVE environment seen by newly activated user services.
+cat > "$tmp/bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_SYSTEMD_ENV_FILE:?}
+[[ -n ${MOCK_SYSTEMD_FAIL:-} ]] && exit 1
+[[ ${1:-} == --user ]] || exit 1
+shift
+cmd=${1:-}
+shift
+touch "$state"
+case "$cmd" in
+  unset-environment)
+    for key in "$@"; do
+      python3 - "$state" "$key" <<'PY'
+import sys
+p, k = sys.argv[1], sys.argv[2]
+lines = [l for l in open(p) if not l.startswith(k + "=")]
+open(p, "w").writelines(lines)
+PY
+    done
+    ;;
+  import-environment)
+    for key in "$@"; do
+      val=${!key-}
+      python3 - "$state" "$key" "$val" <<'PY'
+import sys
+p, k, v = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l for l in open(p) if not l.startswith(k + "=")]
+lines.append(f"{k}={v}\n")
+open(p, "w").writelines(sorted(lines))
+PY
+    done
+    ;;
+  *)
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$tmp/bin/systemctl"
 
-run_probe() {
-  local mode=$1 icd=$2 log=$3
-  : > "$log"
-  env -i PATH="$tmp/fakebin:$PATH" \
-    FAKE_SYSTEMCTL_LOG="$log" \
+cat > "$tmp/bin/dbus-update-activation-environment" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+state=${MOCK_DBUS_ENV_FILE:?}
+touch "$state"
+for kv in "$@"; do
+  key=${kv%%=*}
+  val=${kv#*=}
+  python3 - "$state" "$key" "$val" <<'PY'
+import sys
+p, k, v = sys.argv[1], sys.argv[2], sys.argv[3]
+lines = [l for l in open(p) if not l.startswith(k + "=")]
+lines.append(f"{k}={v}\n")
+open(p, "w").writelines(sorted(lines))
+PY
+done
+EOF
+chmod +x "$tmp/bin/dbus-update-activation-environment"
+
+run_full_dry() {
+  local mode=$1 icd=$2
+  shift 2
+  env -i PATH="$tmp/bin:$PATH" \
+    XDG_RUNTIME_DIR="$tmp/runtime" \
+    LAGUNA_SKIP_SEATD_WAIT=1 \
+    LAGUNA_SKIP_DBUS_START=1 \
+    LAGUNA_ENV_BOOTSTRAP="$tmp/no-bootstrap" \
     LAGUNA_SESSION_DRY_RUN=1 \
+    LAGUNA_SYNC_ENV_IN_DRY_RUN=1 \
     LAGUNA_DRI_DEV_DIR="$tmp/dev/dri" \
     LAGUNA_SYS_DRM_DIR="$tmp/sys/class/drm" \
     LAGUNA_DRI_LIB_DIR="$tmp/usr/lib/dri" \
+    LAGUNA_LIB_SEARCH_PATH="$tmp/libdir" \
     LAGUNA_RENDER_MODE="$mode" \
     LAGUNA_PVR_ICD="$icd" \
-    bash -e "$tmp/probe.sh"
+    MOCK_SYSTEMD_ENV_FILE="$tmp/systemd.env" \
+    MOCK_DBUS_ENV_FILE="$tmp/dbus.env" \
+    "$@" \
+    bash "$script"
 }
 
 assert_absent() {
@@ -65,9 +152,23 @@ assert_absent() {
   fi
 }
 
-# 1. Auto selects PowerVR Volcanic + Zink when ICD and library exist, and clears
-# stale software-mode env from systemd --user.
-out=$(run_probe auto "$tmp/icd/good.json" "$tmp/sc1.log" 2>"$tmp/err1")
+# 1. Auto selects PowerVR Volcanic + Zink when ICD and ELF library exist,
+#    cleaning seeded llvmpipe vars from both launcher and user-manager env.
+cat > "$tmp/systemd.env" <<'EOF'
+AQ_NO_AUX_RENDERER=1
+GALLIUM_DRIVER=llvmpipe
+GBM_ALWAYS_SOFTWARE=1
+LIBGL_ALWAYS_SOFTWARE=1
+MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+QT_QUICK_BACKEND=software
+EOF
+out=$(run_full_dry auto "$tmp/icd/good.json" \
+  AQ_NO_AUX_RENDERER=1 \
+  GALLIUM_DRIVER=llvmpipe \
+  GBM_ALWAYS_SOFTWARE=1 \
+  LIBGL_ALWAYS_SOFTWARE=1 \
+  MESA_LOADER_DRIVER_OVERRIDE=kms_swrast \
+  QT_QUICK_BACKEND=software 2>"$tmp/err1")
 grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
 grep -qx 'GALLIUM_DRIVER=zink' <<< "$out"
 grep -qx 'PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1' <<< "$out"
@@ -78,30 +179,184 @@ assert_absent '^LIBGL_ALWAYS_SOFTWARE=' "$out"
 assert_absent '^MESA_LOADER_DRIVER_OVERRIDE=' "$out"
 assert_absent '^QT_QUICK_BACKEND=' "$out"
 assert_absent '^AQ_NO_AUX_RENDERER=' "$out"
+sys_env=$(cat "$tmp/systemd.env")
+grep -qx 'GALLIUM_DRIVER=zink' <<< "$sys_env"
+grep -qx "VK_DRIVER_FILES=$tmp/icd/good.json" <<< "$sys_env"
+assert_absent '^LIBGL_ALWAYS_SOFTWARE=' "$sys_env"
+assert_absent '^MESA_LOADER_DRIVER_OVERRIDE=' "$sys_env"
+assert_absent '^QT_QUICK_BACKEND=' "$sys_env"
+assert_absent '^AQ_NO_AUX_RENDERER=' "$sys_env"
 grep -q 'render_mode=pvr-volcanic' "$tmp/err1"
-grep -qx -- '--user unset-environment AQ_NO_AUX_RENDERER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE QT_QUICK_BACKEND' "$tmp/sc1.log"
 
-# 2. Missing ICD library falls back safely to llvmpipe and clears stale PVR env.
-out=$(run_probe auto "$tmp/icd/missing-lib.json" "$tmp/sc2.log" 2>"$tmp/err2")
+# 2. Multiline JSON + relative library_path resolves against manifest dir (not CWD).
+(cd / && out=$(run_full_dry auto "$tmp/icd/multiline-rel.json" 2>"$tmp/err2") && \
+  grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out" && \
+  grep -qx "VK_DRIVER_FILES=$tmp/icd/multiline-rel.json" <<< "$out")
+
+# 3. Bare library filename resolves via library search path.
+out=$(run_full_dry auto "$tmp/icd/bare-name.json" 2>"$tmp/err3")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+
+# 4. Reject missing, 0-byte, directory, malformed, and outside-ICD manifests.
+for bad in missing-lib.json empty-lib.json dir-lib.json malformed.json outside-icd.json; do
+  out=$(run_full_dry auto "$tmp/icd/$bad" 2>"$tmp/err_bad")
+  grep -qx 'LAGUNA_RENDER_MODE=llvmpipe' <<< "$out"
+  grep -qx 'GALLIUM_DRIVER=llvmpipe' <<< "$out"
+  assert_absent '^VK_DRIVER_FILES=' "$out"
+done
+
+# 5. Missing zink_dri.so or missing render node falls back cleanly to llvmpipe.
+rm -f "$tmp/usr/lib/dri/zink_dri.so"
+out=$(run_full_dry auto "$tmp/icd/good.json" 2>"$tmp/err5a")
+grep -qx 'LAGUNA_RENDER_MODE=llvmpipe' <<< "$out"
+: > "$tmp/usr/lib/dri/zink_dri.so"
+
+mv "$tmp/dev/dri/renderD128" "$tmp/dev/dri/hidden_render"
+out=$(run_full_dry auto "$tmp/icd/good.json" 2>"$tmp/err5b")
+grep -qx 'LAGUNA_RENDER_MODE=llvmpipe' <<< "$out"
+mv "$tmp/dev/dri/hidden_render" "$tmp/dev/dri/renderD128"
+
+# 6. Switching from seeded pvr-volcanic to llvmpipe clears VK/PVR vars in both
+#    launcher and systemd user-manager env.
+out=$(run_full_dry llvmpipe "$tmp/icd/good.json" \
+  GALLIUM_DRIVER=zink \
+  PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+  VK_DRIVER_FILES=/old.json \
+  VK_ICD_FILENAMES=/old.json 2>"$tmp/err6")
 grep -qx 'LAGUNA_RENDER_MODE=llvmpipe' <<< "$out"
 grep -qx 'GALLIUM_DRIVER=llvmpipe' <<< "$out"
-grep -qx 'LIBGL_ALWAYS_SOFTWARE=1' <<< "$out"
-grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=kms_swrast' <<< "$out"
-grep -qx 'QT_QUICK_BACKEND=software' <<< "$out"
-grep -qx 'AQ_NO_AUX_RENDERER=1' <<< "$out"
 assert_absent '^VK_DRIVER_FILES=' "$out"
 assert_absent '^VK_ICD_FILENAMES=' "$out"
 assert_absent '^PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=' "$out"
-grep -q 'render_mode=llvmpipe' "$tmp/err2"
-grep -qx -- '--user unset-environment PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD' "$tmp/sc2.log"
+sys_env=$(cat "$tmp/systemd.env")
+grep -qx 'GALLIUM_DRIVER=llvmpipe' <<< "$sys_env"
+assert_absent '^VK_DRIVER_FILES=' "$sys_env"
+assert_absent '^VK_ICD_FILENAMES=' "$sys_env"
+assert_absent '^PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=' "$sys_env"
 
-# 3. Explicit LAGUNA_RENDER_MODE=llvmpipe forces software fallback even with valid ICD.
-out=$(run_probe llvmpipe "$tmp/icd/good.json" "$tmp/sc3.log" 2>"$tmp/err3")
+# 7. Switching from seeded pvr-volcanic to native-dri clears BOTH zink/VK and software vars.
+: > "$tmp/usr/lib/dri/powervr_dri.so"
+out=$(run_full_dry native-dri "$tmp/icd/good.json" \
+  GALLIUM_DRIVER=zink \
+  PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1 \
+  VK_DRIVER_FILES=/old.json \
+  VK_ICD_FILENAMES=/old.json \
+  LIBGL_ALWAYS_SOFTWARE=1 \
+  MESA_LOADER_DRIVER_OVERRIDE=kms_swrast 2>"$tmp/err7")
+grep -qx 'LAGUNA_RENDER_MODE=native-dri' <<< "$out"
+assert_absent '^GALLIUM_DRIVER=' "$out"
+assert_absent '^VK_DRIVER_FILES=' "$out"
+assert_absent '^PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=' "$out"
+assert_absent '^LIBGL_ALWAYS_SOFTWARE=' "$out"
+sys_env=$(cat "$tmp/systemd.env")
+grep -qx 'LAGUNA_RENDER_MODE=native-dri' <<< "$sys_env"
+assert_absent '^GALLIUM_DRIVER=' "$sys_env"
+assert_absent '^VK_DRIVER_FILES=' "$sys_env"
+rm -f "$tmp/usr/lib/dri/powervr_dri.so"
+
+# 8. Standalone dbus-daemon fallback (systemctl --user unavailable) clears stale
+#    vars via dbus-update-activation-environment.
+: > "$tmp/dbus.env"
+out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
+  MOCK_SYSTEMD_FAIL=1 2>"$tmp/err8")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+dbus_env=$(cat "$tmp/dbus.env")
+grep -qx 'GALLIUM_DRIVER=zink' <<< "$dbus_env"
+grep -qx 'LIBGL_ALWAYS_SOFTWARE=' <<< "$dbus_env"
+grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=' <<< "$dbus_env"
+
+# 9. Unknown LAGUNA_RENDER_MODE is rejected explicitly and falls back to llvmpipe.
+out=$(run_full_dry bogus-mode "$tmp/icd/good.json" 2>"$tmp/err9")
 grep -qx 'LAGUNA_RENDER_MODE=llvmpipe' <<< "$out"
-grep -qx 'GALLIUM_DRIVER=llvmpipe' <<< "$out"
-grep -q 'render_mode=llvmpipe' "$tmp/err3"
+grep -q 'unknown LAGUNA_RENDER_MODE=bogus-mode' "$tmp/err9"
 
-# 4. Chromium wrapper injects PowerVR Volcanic ANGLE-GLES Wayland flags only in pvr-volcanic.
+# 10. Bounded auto fallback: if Hyprland exits non-zero during Volcanic init,
+#     session switches cleanly to llvmpipe, stamps fallback, and subsequent auto
+#     starts go straight to llvmpipe (no infinite crash loop).
+cat > "$tmp/bin/mock-hyprland" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'launch mode=%s gallium=%s vk=%s\n' \
+  "${LAGUNA_RENDER_MODE:-}" "${GALLIUM_DRIVER:-}" "${VK_DRIVER_FILES:-none}" \
+  >> "${MOCK_HYPR_LOG:?}"
+if [[ ${LAGUNA_RENDER_MODE:-} == pvr-volcanic ]]; then
+  exit 1
+fi
+exit 0
+EOF
+chmod +x "$tmp/bin/mock-hyprland"
+
+: > "$tmp/hypr.log"
+rm -f "$tmp/runtime/laguna-hyprland-gpu-fallback"
+env -i PATH="$tmp/bin:$PATH" \
+  XDG_RUNTIME_DIR="$tmp/runtime" \
+  LAGUNA_SKIP_SEATD_WAIT=1 \
+  LAGUNA_SKIP_DBUS_START=1 \
+  LAGUNA_ALLOW_FAKE_DRM=1 \
+  LAGUNA_ENV_BOOTSTRAP="$tmp/no-bootstrap" \
+  LAGUNA_DRI_DEV_DIR="$tmp/dev/dri" \
+  LAGUNA_SYS_DRM_DIR="$tmp/sys/class/drm" \
+  LAGUNA_DRI_LIB_DIR="$tmp/usr/lib/dri" \
+  LAGUNA_PVR_ICD="$tmp/icd/good.json" \
+  LAGUNA_HYPRLAND_BIN="$tmp/bin/mock-hyprland" \
+  LAGUNA_HYPRLAND_CONFIG="$tmp/hypr.lua" \
+  LAGUNA_GPU_FAIL_WINDOW_SECS=15 \
+  MOCK_SYSTEMD_ENV_FILE="$tmp/systemd.env" \
+  MOCK_DBUS_ENV_FILE="$tmp/dbus.env" \
+  MOCK_HYPR_LOG="$tmp/hypr.log" \
+  bash "$script" 2>"$tmp/err10a"
+
+grep -qx 'launch mode=pvr-volcanic gallium=zink vk='"$tmp/icd/good.json" "$tmp/hypr.log"
+grep -qx 'launch mode=llvmpipe gallium=llvmpipe vk=none' "$tmp/hypr.log"
+test -f "$tmp/runtime/laguna-hyprland-gpu-fallback"
+sys_env=$(cat "$tmp/systemd.env")
+grep -qx 'GALLIUM_DRIVER=llvmpipe' <<< "$sys_env"
+assert_absent '^VK_DRIVER_FILES=' "$sys_env"
+
+# Second auto start must honor fallback stamp and go directly to llvmpipe.
+: > "$tmp/hypr.log"
+env -i PATH="$tmp/bin:$PATH" \
+  XDG_RUNTIME_DIR="$tmp/runtime" \
+  LAGUNA_SKIP_SEATD_WAIT=1 \
+  LAGUNA_SKIP_DBUS_START=1 \
+  LAGUNA_ALLOW_FAKE_DRM=1 \
+  LAGUNA_ENV_BOOTSTRAP="$tmp/no-bootstrap" \
+  LAGUNA_DRI_DEV_DIR="$tmp/dev/dri" \
+  LAGUNA_SYS_DRM_DIR="$tmp/sys/class/drm" \
+  LAGUNA_DRI_LIB_DIR="$tmp/usr/lib/dri" \
+  LAGUNA_PVR_ICD="$tmp/icd/good.json" \
+  LAGUNA_HYPRLAND_BIN="$tmp/bin/mock-hyprland" \
+  LAGUNA_HYPRLAND_CONFIG="$tmp/hypr.lua" \
+  MOCK_SYSTEMD_ENV_FILE="$tmp/systemd.env" \
+  MOCK_DBUS_ENV_FILE="$tmp/dbus.env" \
+  MOCK_HYPR_LOG="$tmp/hypr.log" \
+  bash "$script" 2>"$tmp/err10b"
+
+test "$(wc -l < "$tmp/hypr.log" | tr -d ' ')" = "1"
+grep -qx 'launch mode=llvmpipe gallium=llvmpipe vk=none' "$tmp/hypr.log"
+
+# 11. Explicit pvr-volcanic clears fallback stamp and overrides bootstrap software vars.
+cat > "$tmp/bootstrap.sh" <<'EOF'
+export LIBGL_ALWAYS_SOFTWARE=1
+export MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
+export QT_QUICK_BACKEND=software
+EOF
+out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
+  LAGUNA_ENV_BOOTSTRAP="$tmp/bootstrap.sh" 2>"$tmp/err11")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+assert_absent '^LIBGL_ALWAYS_SOFTWARE=' "$out"
+assert_absent '^MESA_LOADER_DRIVER_OVERRIDE=' "$out"
+assert_absent '^QT_QUICK_BACKEND=' "$out"
+test ! -e "$tmp/runtime/laguna-hyprland-gpu-fallback"
+
+# 12. Chromium wrapper injects PowerVR Volcanic ANGLE-GLES Wayland flags only in pvr-volcanic.
+mkdir -p "$tmp/fakebin" "$tmp/home/.config" "$tmp/stage"
+cat > "$tmp/fakebin/chromium" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@"
+EOF
+chmod +x "$tmp/fakebin/chromium"
+
 cout=$(env -i PATH="$PATH" HOME="$tmp/home" LAGUNA_RENDER_MODE=pvr-volcanic \
   LAGUNA_CHROMIUM_BIN="$tmp/fakebin/chromium" "$chromium_wrap" https://example.com)
 grep -qx -- '--use-gl=angle' <<< "$cout"
@@ -111,7 +366,7 @@ grep -qx -- '--disable-gpu-rasterization' <<< "$cout"
 grep -qx -- '--ignore-gpu-blocklist' <<< "$cout"
 grep -qx -- 'https://example.com' <<< "$cout"
 
-# 5. Chromium wrapper passes through untouched on llvmpipe or unset render mode.
+# 13. Chromium wrapper passes through untouched on llvmpipe or unset render mode.
 cout=$(env -i PATH="$PATH" HOME="$tmp/home" LAGUNA_RENDER_MODE=llvmpipe \
   LAGUNA_CHROMIUM_BIN="$tmp/fakebin/chromium" "$chromium_wrap" --incognito https://example.com)
 [[ $cout == $'--incognito\nhttps://example.com' ]]
@@ -120,7 +375,7 @@ cout=$(env -i PATH="$PATH" HOME="$tmp/home" \
   LAGUNA_CHROMIUM_BIN="$tmp/fakebin/chromium" "$chromium_wrap" https://example.com)
 [[ $cout == 'https://example.com' ]]
 
-# 6. Chromium wrapper respects explicit CLI, user multi-flag lines, and system flags overrides.
+# 14. Chromium wrapper respects explicit CLI, user multi-flag lines, and system flags overrides.
 printf '%s\n' '# comment' '--incognito --use-angle=swiftshader' '--disable-features=CustomFeature' > "$tmp/home/.config/chromium-flags.conf"
 printf '%s\n' '--ignore-gpu-blocklist' > "$tmp/sys-chromium-flags.conf"
 cout=$(env -i PATH="$PATH" HOME="$tmp/home" LAGUNA_RENDER_MODE=pvr-volcanic \
@@ -133,16 +388,7 @@ assert_absent '^--disable-gpu-rasterization$' "$cout"
 assert_absent '^--ignore-gpu-blocklist$' "$cout"
 grep -qx -- '--enable-gpu-rasterization' <<< "$cout"
 
-# 7. native-dri clears both software and PowerVR overrides from process and systemd --user.
-: > "$tmp/usr/lib/dri/powervr_dri.so"
-out=$(run_probe auto "$tmp/icd/good.json" "$tmp/sc4.log" 2>"$tmp/err4")
-rm -f "$tmp/usr/lib/dri/powervr_dri.so"
-grep -qx 'LAGUNA_RENDER_MODE=native-dri' <<< "$out"
-assert_absent '^GALLIUM_DRIVER=' "$out"
-assert_absent '^VK_DRIVER_FILES=' "$out"
-grep -qx -- '--user unset-environment AQ_NO_AUX_RENDERER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE QT_QUICK_BACKEND GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD' "$tmp/sc4.log"
-
-# 8. Package install script stages the Chromium wrapper cleanly.
+# 15. Package install script stages both laguna-hyprland-session and the Chromium wrapper cleanly.
 "$pkg_dir/install" "$tmp/stage"
 [[ -x "$tmp/stage/usr/local/bin/chromium" ]]
 [[ -x "$tmp/stage/usr/local/bin/laguna-hyprland-session" ]]
