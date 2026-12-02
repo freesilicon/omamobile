@@ -207,6 +207,8 @@ try:
         k, v = item.split("=", 1)
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", k) or k in params:
             sys.exit(2)
+        if not re.fullmatch(r"(?:[0-9A-Za-z_./\\-]|%[0-9A-Fa-f]{2})*", v):
+            sys.exit(2)
         if b"\x00" in unquote_to_bytes(v):
             sys.exit(2)
         val = unquote(v)
@@ -357,6 +359,7 @@ started_standalone_dbus=0
 ensure_session_bus() {
     [[ -z ${LAGUNA_SKIP_DBUS_START:-} ]] || return 0
     [[ -r /proc/net/unix ]] || return 0
+    dbus_address_matches_default_bus || return 0
     local bus_socket=$XDG_RUNTIME_DIR/bus
     # In /proc/net/unix, 00010000 is the accept flag and 0001 is SOCK_STREAM.
     if ! awk -v path="$bus_socket" '$4 == "00010000" && $5 == "0001" && $8 == path { listening = 1; exit } END { exit !listening }' /proc/net/unix; then
