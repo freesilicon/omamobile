@@ -195,29 +195,41 @@ import os
 import sys
 from urllib.parse import unquote
 
-addr, default_sock = sys.argv[1], sys.argv[2]
-if not addr or ";" in addr:
-    # Multi-address or empty: fail closed as ambiguous/default.
-    sys.exit(2)
-if not addr.startswith("unix:"):
-    sys.exit(2)
-params = {}
-for item in addr[5:].split(","):
-    if "=" not in item:
+try:
+    addr, default_sock = sys.argv[1], sys.argv[2]
+    if not addr or ";" in addr or not addr.startswith("unix:"):
         sys.exit(2)
-    k, v = item.split("=", 1)
-    params[k] = unquote(v)
-sock_path = params.get("path")
-if not sock_path:
+    params = {}
+    for item in addr[5:].split(","):
+        if "=" not in item:
+            sys.exit(2)
+        k, v = item.split("=", 1)
+        if not k or k in params:
+            sys.exit(2)
+        val = unquote(v)
+        if "\x00" in val:
+            sys.exit(2)
+        params[k] = val
+    sock_path = params.get("path")
+    if not sock_path:
+        sys.exit(2)
+    same = os.path.realpath(sock_path) == os.path.realpath(default_sock)
+    sys.exit(0 if same else 1)
+except SystemExit:
+    raise
+except Exception:
     sys.exit(2)
-same = os.path.realpath(sock_path) == os.path.realpath(default_sock)
-sys.exit(0 if same else 1)
 PY
 }
 
 session_bus_backend() {
     if [[ ${started_standalone_dbus:-0} == 1 ]]; then
         printf '%s\n' standalone
+        return 0
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        # Cannot confirm whether an inherited bus is dbus-broker or dbus-daemon.
+        printf '%s\n' unknown
         return 0
     fi
     local match_rc=0
@@ -230,11 +242,6 @@ session_bus_backend() {
     fi
     if (( match_rc != 0 )); then
         # Ambiguous or non-unix:path address: fail closed.
-        printf '%s\n' unknown
-        return 0
-    fi
-    if ! command -v systemctl >/dev/null 2>&1; then
-        # Cannot confirm whether the default socket is dbus-broker or dbus-daemon.
         printf '%s\n' unknown
         return 0
     fi
