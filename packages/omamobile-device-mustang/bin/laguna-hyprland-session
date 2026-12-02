@@ -37,7 +37,9 @@ hyprland_config=${LAGUNA_HYPRLAND_CONFIG:-/root/.config/hypr/hyprland.lua}
 state_dir=${LAGUNA_RENDER_STATE_DIR:-$XDG_RUNTIME_DIR}
 fallback_stamp=$state_dir/laguna-hyprland-gpu-fallback
 fail_window=${LAGUNA_GPU_FAIL_WINDOW_SECS:-15}
-if [[ ! $fail_window =~ ^[0-9]+$ ]]; then
+if [[ $fail_window =~ ^[0-9]+$ ]]; then
+    fail_window=$((10#$fail_window))
+else
     fail_window=15
 fi
 
@@ -58,22 +60,33 @@ fi
 pvr_icd_has_library() {
     local icd_json=$1
     [[ -f $icd_json && -r $icd_json ]] || return 1
-    python3 - "$icd_json" "${LAGUNA_LIB_SEARCH_PATH:-/usr/lib:/usr/lib64:/lib}" <<'PY'
+    python3 - "$icd_json" <<'PY'
 import json
 import os
+import struct
 import sys
 
-icd_path, default_search = sys.argv[1], sys.argv[2]
+icd_path = sys.argv[1]
+
+def reject_constant(token):
+    raise ValueError(f"invalid JSON constant: {token}")
+
 try:
     with open(icd_path, "r", encoding="utf-8") as fh:
-        data = json.load(fh)
+        data = json.load(fh, parse_constant=reject_constant)
 except Exception:
     sys.exit(1)
 
 if not isinstance(data, dict):
     sys.exit(1)
+fmt_ver = data.get("file_format_version")
+if not isinstance(fmt_ver, str) or not fmt_ver.strip():
+    sys.exit(1)
 icd = data.get("ICD")
 if not isinstance(icd, dict):
+    sys.exit(1)
+api_ver = icd.get("api_version")
+if not isinstance(api_ver, str) or not api_ver.strip():
     sys.exit(1)
 lib_path = icd.get("library_path")
 if (
@@ -84,31 +97,42 @@ if (
 ):
     sys.exit(1)
 
-def is_valid_elf_file(path):
+def is_valid_elf_shared_lib(path):
     if not os.path.isfile(path) or not os.access(path, os.R_OK):
         return False
     try:
         with open(path, "rb") as fh:
-            return fh.read(4) == b"\x7fELF"
+            hdr = fh.read(64)
     except OSError:
         return False
+    if len(hdr) < 52 or hdr[:4] != b"\x7fELF":
+        return False
+    ei_class = hdr[4]
+    ei_data = hdr[5]
+    if ei_class == 2 and len(hdr) < 64:
+        return False
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return False
+    endian = "<" if ei_data == 1 else ">"
+    e_type = struct.unpack(endian + "H", hdr[16:18])[0]
+    return e_type == 3  # ET_DYN
 
 if os.path.isabs(lib_path):
-    sys.exit(0 if is_valid_elf_file(lib_path) else 1)
+    sys.exit(0 if is_valid_elf_shared_lib(lib_path) else 1)
 
 if "/" in lib_path:
     manifest_dir = os.path.dirname(os.path.realpath(icd_path))
     resolved = os.path.normpath(os.path.join(manifest_dir, lib_path))
-    sys.exit(0 if is_valid_elf_file(resolved) else 1)
+    sys.exit(0 if is_valid_elf_shared_lib(resolved) else 1)
 
 search_dirs = []
 ld_path = os.environ.get("LD_LIBRARY_PATH", "")
 if ld_path:
     search_dirs.extend(p for p in ld_path.split(":") if p)
-search_dirs.extend(p for p in default_search.split(":") if p)
+search_dirs.extend(("/usr/lib", "/usr/lib64", "/lib"))
 for base in search_dirs:
     candidate = os.path.join(base, lib_path)
-    if is_valid_elf_file(candidate):
+    if is_valid_elf_shared_lib(candidate):
         sys.exit(0)
 sys.exit(1)
 PY
@@ -165,17 +189,23 @@ elif [[ $requested_mode != llvmpipe ]]; then
     done
 fi
 
+session_bus_uses_dbus_broker() {
+    command -v systemctl >/dev/null 2>&1 &&
+        systemctl --user is-active --quiet dbus-broker.service 2>/dev/null
+}
+
 sync_activation_env() {
     local mode=$1
     local unset_vars=()
     local export_vars=(AQ_DRM_DEVICES EGL_PLATFORM QT_QPA_PLATFORM LAGUNA_RENDER_MODE MESA_SHADER_CACHE_MAX_SIZE)
     local dbus_args=()
     local var
+    local using_dbus_broker=0
 
     case "$mode" in
         pvr-volcanic)
             unset_vars=(AQ_NO_AUX_RENDERER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE QT_QUICK_BACKEND)
-            export_vars+=(GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES)
+            export_vars+=(GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD)
             ;;
         native-dri)
             unset_vars=(AQ_NO_AUX_RENDERER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE QT_QUICK_BACKEND GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD)
@@ -186,25 +216,33 @@ sync_activation_env() {
             ;;
     esac
 
-    local systemd_synced=0
+    if session_bus_uses_dbus_broker; then
+        using_dbus_broker=1
+    fi
+
     if command -v systemctl >/dev/null 2>&1; then
-        if systemctl --user unset-environment "${unset_vars[@]}" 2>/dev/null && \
-           systemctl --user import-environment "${export_vars[@]}" 2>/dev/null; then
-            systemd_synced=1
+        if ! systemctl --user unset-environment "${unset_vars[@]}" 2>/dev/null || \
+           ! systemctl --user import-environment "${export_vars[@]}" 2>/dev/null; then
+            if (( using_dbus_broker )); then
+                printf 'laguna-hyprland-session: warning: failed to sync systemd --user activation environment\n' >&2
+            fi
         fi
     fi
 
-    # On systemd/dbus-broker systems, dbus-broker delegates activation env to
-    # systemd --user; avoid re-introducing empty strings into systemd --user.
-    # For standalone dbus-daemon (no unset op), overwrite cleared vars to empty.
-    if (( ! systemd_synced )) && command -v dbus-update-activation-environment >/dev/null 2>&1; then
+    # On dbus-broker systems, dbus-broker delegates activation env to systemd --user;
+    # sending VAR= would re-insert empty strings into systemd --user.
+    # For standalone dbus-daemon (even alongside systemd --user), update the bus
+    # directly and overwrite cleared vars to empty since D-Bus has no unset op.
+    if (( ! using_dbus_broker )) && command -v dbus-update-activation-environment >/dev/null 2>&1; then
         for var in "${export_vars[@]}"; do
             dbus_args+=("$var=${!var-}")
         done
         for var in "${unset_vars[@]}"; do
             dbus_args+=("$var=")
         done
-        dbus-update-activation-environment "${dbus_args[@]}" 2>/dev/null || true
+        if ! dbus-update-activation-environment "${dbus_args[@]}" 2>/dev/null; then
+            printf 'laguna-hyprland-session: warning: failed to sync D-Bus activation environment\n' >&2
+        fi
     fi
 }
 
@@ -222,13 +260,14 @@ apply_render_env() {
             export PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1
             export VK_DRIVER_FILES="$pvr_icd"
             export VK_ICD_FILENAMES="$pvr_icd"
+            export LAGUNA_PVR_ICD="$pvr_icd"
             ;;
         native-dri)
             unset AQ_NO_AUX_RENDERER MESA_LOADER_DRIVER_OVERRIDE LIBGL_ALWAYS_SOFTWARE GBM_ALWAYS_SOFTWARE QT_QUICK_BACKEND
-            unset GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES
+            unset GALLIUM_DRIVER PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD
             ;;
         *)
-            unset PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES
+            unset PVR_I_WANT_A_BROKEN_VULKAN_DRIVER VK_DRIVER_FILES VK_ICD_FILENAMES LAGUNA_PVR_ICD
             export AQ_NO_AUX_RENDERER=1
             export GALLIUM_DRIVER=llvmpipe GBM_ALWAYS_SOFTWARE=1
             export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=kms_swrast
@@ -256,6 +295,10 @@ ensure_session_bus() {
     fi
 }
 
+if [[ -z ${LAGUNA_SESSION_DRY_RUN:-} ]]; then
+    ensure_session_bus
+fi
+
 apply_render_env "$render_mode"
 log_render_mode
 
@@ -264,19 +307,23 @@ if [[ -n ${LAGUNA_SESSION_DRY_RUN:-} ]]; then
     exit 0
 fi
 
-ensure_session_bus
-
 if [[ $requested_mode == auto && $render_mode != llvmpipe ]]; then
     stopping=0
     start_sec=$SECONDS
-    "$hyprland_bin" --i-am-really-stupid --config "$hyprland_config" &
+    "$hyprland_bin" --i-am-really-stupid --config "$hyprland_config" <&0 &
     child_pid=$!
     trap 'stopping=1; kill -TERM "$child_pid" 2>/dev/null || true' TERM INT
     rc=0
-    wait "$child_pid" || rc=$?
+    while true; do
+        wait "$child_pid" && { rc=0; break; } || rc=$?
+        if (( stopping )) && kill -0 "$child_pid" 2>/dev/null; then
+            continue
+        fi
+        break
+    done
     trap - TERM INT
 
-    if (( rc == 0 || stopping )); then
+    if (( rc == 0 || stopping || rc == 130 || rc == 143 )); then
         exit "$rc"
     fi
 
