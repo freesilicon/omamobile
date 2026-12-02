@@ -330,6 +330,12 @@ grep -qx 'MESA_LOADER_DRIVER_OVERRIDE=' <<< "$dbus_env"
 
 : > "$tmp/dbus.env"
 out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
+  MOCK_DBUS_BROKER=1 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/runtime/%62us" 2>"$tmp/err8esc")
+grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
+test ! -s "$tmp/dbus.env"
+
+: > "$tmp/dbus.env"
+out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
   MOCK_DBUS_BROKER=1 DBUS_SESSION_BUS_ADDRESS="unix:path=$tmp/custom-bus" 2>"$tmp/err8c")
 grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
 sys_env=$(cat "$tmp/systemd.env")

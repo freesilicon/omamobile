@@ -189,21 +189,57 @@ elif [[ $requested_mode != llvmpipe ]]; then
     done
 fi
 
+dbus_address_matches_default_bus() {
+    python3 - "${DBUS_SESSION_BUS_ADDRESS:-}" "$XDG_RUNTIME_DIR/bus" <<'PY'
+import os
+import sys
+from urllib.parse import unquote
+
+addr, default_sock = sys.argv[1], sys.argv[2]
+if not addr or ";" in addr:
+    # Multi-address or empty: fail closed as ambiguous/default.
+    sys.exit(2)
+if not addr.startswith("unix:"):
+    sys.exit(2)
+params = {}
+for item in addr[5:].split(","):
+    if "=" not in item:
+        sys.exit(2)
+    k, v = item.split("=", 1)
+    params[k] = unquote(v)
+sock_path = params.get("path")
+if not sock_path:
+    sys.exit(2)
+same = os.path.realpath(sock_path) == os.path.realpath(default_sock)
+sys.exit(0 if same else 1)
+PY
+}
+
 session_bus_backend() {
-    if [[ ${DBUS_SESSION_BUS_ADDRESS:-} != "unix:path=$XDG_RUNTIME_DIR/bus" ]]; then
-        printf '%s\n' standalone
-        return 0
-    fi
     if [[ ${started_standalone_dbus:-0} == 1 ]]; then
         printf '%s\n' standalone
         return 0
     fi
-    if ! command -v systemctl >/dev/null 2>&1; then
+    local match_rc=0
+    dbus_address_matches_default_bus || match_rc=$?
+    if (( match_rc == 1 )); then
+        # Confirmed distinct unix:path socket (not an alias/escaped spelling of
+        # $XDG_RUNTIME_DIR/bus managed by systemd --user dbus-broker.service).
         printf '%s\n' standalone
         return 0
     fi
-    local state rc=0
-    state=$(systemctl --user is-active dbus-broker.service 2>/dev/null) || rc=$?
+    if (( match_rc != 0 )); then
+        # Ambiguous or non-unix:path address: fail closed.
+        printf '%s\n' unknown
+        return 0
+    fi
+    if ! command -v systemctl >/dev/null 2>&1; then
+        # Cannot confirm whether the default socket is dbus-broker or dbus-daemon.
+        printf '%s\n' unknown
+        return 0
+    fi
+    local state
+    state=$(systemctl --user is-active dbus-broker.service 2>/dev/null) || true
     case "$state" in
         active|activating|reloading)
             printf '%s\n' broker
