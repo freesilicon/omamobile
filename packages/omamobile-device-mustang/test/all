@@ -339,7 +339,8 @@ for bad_addr in \
   "unix:path=$tmp/runtime/%00bus" \
   "unix:path=$tmp/custom-bus,g%00uid=x" \
   "unix:path=$tmp/custom%2" \
-  "unix:path=$tmp/custom,guid=%GG"; do
+  "unix:path=$tmp/custom,guid=%GG" \
+  "unix:path=$tmp/runtime/bus,abstract=other"; do
   : > "$tmp/dbus.env"
   out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
     MOCK_DBUS_BROKER=1 DBUS_SESSION_BUS_ADDRESS="$bad_addr" 2>"$tmp/err8bad")

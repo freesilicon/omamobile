@@ -194,7 +194,7 @@ dbus_address_matches_default_bus() {
 import os
 import re
 import sys
-from urllib.parse import unquote, unquote_to_bytes
+from urllib.parse import unquote_to_bytes
 
 try:
     addr, default_sock = sys.argv[1], sys.argv[2]
@@ -207,18 +207,16 @@ try:
         k, v = item.split("=", 1)
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", k) or k in params:
             sys.exit(2)
-        if not re.fullmatch(r"(?:[0-9A-Za-z_./\\-]|%[0-9A-Fa-f]{2})*", v):
+        if not re.fullmatch(r"(?:[0-9A-Za-z_./\\*-]|%[0-9A-Fa-f]{2})*", v):
             sys.exit(2)
-        if b"\x00" in unquote_to_bytes(v):
+        raw = unquote_to_bytes(v)
+        if b"\x00" in raw:
             sys.exit(2)
-        val = unquote(v)
-        if "\x00" in val:
-            sys.exit(2)
-        params[k] = val
+        params[k] = raw
     sock_path = params.get("path")
-    if not sock_path:
+    if not sock_path or any(k in params for k in ("abstract", "tmpdir", "dir")):
         sys.exit(2)
-    same = os.path.realpath(sock_path) == os.path.realpath(default_sock)
+    same = os.path.realpath(sock_path) == os.path.realpath(os.fsencode(default_sock))
     sys.exit(0 if same else 1)
 except SystemExit:
     raise
