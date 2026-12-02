@@ -334,7 +334,10 @@ out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
 grep -qx 'LAGUNA_RENDER_MODE=pvr-volcanic' <<< "$out"
 test ! -s "$tmp/dbus.env"
 
-for bad_addr in "unix:path=$tmp/runtime/bus,path=$tmp/other" "unix:path=$tmp/runtime/%00bus"; do
+for bad_addr in \
+  "unix:path=$tmp/runtime/bus,path=$tmp/other" \
+  "unix:path=$tmp/runtime/%00bus" \
+  "unix:path=$tmp/custom-bus,g%00uid=x"; do
   : > "$tmp/dbus.env"
   out=$(run_full_dry pvr-volcanic "$tmp/icd/good.json" \
     MOCK_DBUS_BROKER=1 DBUS_SESSION_BUS_ADDRESS="$bad_addr" 2>"$tmp/err8bad")

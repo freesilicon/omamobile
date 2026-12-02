@@ -192,8 +192,9 @@ fi
 dbus_address_matches_default_bus() {
     python3 - "${DBUS_SESSION_BUS_ADDRESS:-}" "$XDG_RUNTIME_DIR/bus" <<'PY'
 import os
+import re
 import sys
-from urllib.parse import unquote
+from urllib.parse import unquote, unquote_to_bytes
 
 try:
     addr, default_sock = sys.argv[1], sys.argv[2]
@@ -204,7 +205,9 @@ try:
         if "=" not in item:
             sys.exit(2)
         k, v = item.split("=", 1)
-        if not k or k in params:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", k) or k in params:
+            sys.exit(2)
+        if b"\x00" in unquote_to_bytes(v):
             sys.exit(2)
         val = unquote(v)
         if "\x00" in val:
